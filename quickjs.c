@@ -49,6 +49,9 @@
 
 #define OPTIMIZE         1
 #define SHORT_OPCODES    1
+#ifndef CONFIG_LAZY_COMPILE
+#define CONFIG_LAZY_COMPILE 1
+#endif
 #if defined(__EMSCRIPTEN__)
 #define DIRECT_DISPATCH  0
 #else
@@ -381,6 +384,10 @@ struct JSRuntime {
     JSSharedArrayBufferFunctions sab_funcs;
     /* see JS_SetStripInfo() */
     uint8_t strip_flags;
+#if CONFIG_LAZY_COMPILE
+    /* see JS_SetLazyCompile() */
+    uint8_t lazy_compile_disabled;
+#endif
     
     /* Shape hash table */
     int shape_hash_bits;
@@ -682,6 +689,63 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+#if CONFIG_LAZY_COMPILE
+typedef struct JSLazySource {
+    uint32_t ref_count;
+    uint32_t len;
+    uint32_t base_line;
+    uint32_t base_col;
+    JSAtom filename;
+    uint32_t *line_starts;
+    int line_starts_count;
+    int lookup_count;
+    int8_t line_starts_ready;
+    uint8_t all_ascii;
+    uint8_t strip_source;
+    uint8_t strip_debug;
+    uint8_t is_module;
+    uint8_t allow_html_comments;
+    char buf[];
+} JSLazySource;
+
+typedef struct JSLazyFuncInfo {
+    JSLazySource *source;
+    struct JSFunctionBytecode *compiled;
+    uint32_t src_start;
+    uint32_t src_end;
+    uint32_t parse_start;
+    uint32_t parse_end;
+    uint16_t outer_closure_count;
+    uint8_t func_type;
+    uint8_t is_func_expr;
+} JSLazyFuncInfo;
+
+typedef struct JSLazyScopeEntry {
+    uint64_t hash;
+    uint32_t scope_id;
+    uint32_t gen;
+    uint8_t kind;
+} JSLazyScopeEntry;
+
+typedef struct JSLazyParentVarEntry {
+    uint64_t hash;
+    int idx; /* >= 0: cur->vars[idx]; < 0: cur->args[-idx - 1] */
+    int next;
+} JSLazyParentVarEntry;
+
+typedef struct JSLazyPreparsePool {
+    JSLazyScopeEntry *scope_tab;
+    uint32_t scope_cap;
+    uint32_t scope_used;
+    uint32_t scope_gen;
+    uint32_t next_scope_id;
+} JSLazyPreparsePool;
+
+static void qjs_lazy_source_release(JSRuntime *rt, JSLazySource *src);
+static struct JSFunctionBytecode *qjs_materialize_bytecode(JSContext *ctx, struct JSFunctionBytecode *b_lazy);
+static no_inline struct JSFunctionBytecode *qjs_materialize_func_obj(JSContext *ctx, JSObject *p);
+#endif
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t js_mode;
@@ -698,6 +762,9 @@ typedef struct JSFunctionBytecode {
     uint8_t has_debug : 1;
     uint8_t read_only_bytecode : 1;
     uint8_t is_direct_or_indirect_eval : 1; /* used by JS_GetScriptOrModuleName() */
+#if CONFIG_LAZY_COMPILE
+    uint8_t is_lazy : 1;
+#endif
     /* XXX: 10 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
@@ -713,6 +780,9 @@ typedef struct JSFunctionBytecode {
     JSValue *cpool; /* constant pool (self pointer) */
     int cpool_count;
     int closure_var_count;
+#if CONFIG_LAZY_COMPILE
+    JSLazyFuncInfo *lazy_info;
+#endif
     struct {
         /* debug info, move to separate structure to save memory? */
         JSAtom filename;
@@ -2258,6 +2328,27 @@ void JS_SetStripInfo(JSRuntime *rt, int flags)
 int JS_GetStripInfo(JSRuntime *rt)
 {
     return rt->strip_flags;
+}
+
+void JS_SetLazyCompile(JSRuntime *rt, BOOL enabled)
+{
+#if CONFIG_LAZY_COMPILE
+    if (rt)
+        rt->lazy_compile_disabled = enabled ? 0 : 1;
+#else
+    (void)rt;
+    (void)enabled;
+#endif
+}
+
+BOOL JS_GetLazyCompile(JSRuntime *rt)
+{
+#if CONFIG_LAZY_COMPILE
+    return rt ? !rt->lazy_compile_disabled : FALSE;
+#else
+    (void)rt;
+    return FALSE;
+#endif
 }
 
 static int JS_EnqueueJob2(JSContext *ctx, JSJobFunc *job_func,
@@ -6620,6 +6711,10 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             }
             if (b->realm)
                 mark_func(rt, &b->realm->header);
+#if CONFIG_LAZY_COMPILE
+            if (b->is_lazy && b->lazy_info && b->lazy_info->compiled)
+                mark_func(rt, &b->lazy_info->compiled->header);
+#endif
         }
         break;
     case JS_GC_OBJ_TYPE_VAR_REF:
@@ -17295,6 +17390,14 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     JSVarRef **var_refs;
     int i;
 
+#if CONFIG_LAZY_COMPILE
+    if (unlikely(b->is_lazy && b->lazy_info && b->lazy_info->compiled)) {
+        JSFunctionBytecode *b_real = b->lazy_info->compiled;
+        JS_DupValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b_real));
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+        b = b_real;
+    }
+#endif
     p = JS_VALUE_GET_OBJ(func_obj);
     p->u.func.function_bytecode = b;
     p->u.func.home_object = NULL;
@@ -17850,6 +17953,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          (JSValueConst *)argv, flags);
     }
     b = p->u.func.function_bytecode;
+#if CONFIG_LAZY_COMPILE
+    if (unlikely(b->is_lazy)) {
+        b = qjs_materialize_func_obj(caller_ctx, p);
+        if (!b)
+            return JS_EXCEPTION;
+    }
+#endif
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -18494,7 +18604,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 val = *var_refs[idx]->pvalue;
                 if (unlikely(JS_IsUninitialized(val))) {
                     JSClosureVar *cv = &b->closure_var[idx];
+#if CONFIG_LAZY_COMPILE
+                    if (cv->is_lexical || var_refs[idx]->is_lexical) {
+#else
                     if (cv->is_lexical) {
+#endif
                         JS_ThrowReferenceErrorUninitialized(ctx, cv->var_name);
                         goto exception;
                     } else {
@@ -20785,6 +20899,13 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
 
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
+#if CONFIG_LAZY_COMPILE
+    if (unlikely(b->is_lazy)) {
+        b = qjs_materialize_func_obj(ctx, p);
+        if (!b)
+            return NULL;
+    }
+#endif
     arg_buf_len = max_int(b->arg_count, argc);
     s = js_malloc(ctx, sizeof(*s) + sizeof(JSValue) * (arg_buf_len + b->var_count + b->stack_size) + sizeof(JSVarRef *) * b->var_ref_count);
     if (!s)
@@ -21826,6 +21947,17 @@ typedef struct {
     int line_num;
     int col_num;
     const uint8_t *buf_start;
+#if CONFIG_LAZY_COMPILE
+    JSContext *ctx;
+    const uint8_t *buf_end;
+    uint32_t *line_starts;
+    int line_starts_count;
+    int lookup_count;
+    int8_t line_starts_ready;
+    uint8_t all_ascii;
+    uint32_t base_line;
+    uint32_t base_col;
+#endif
 } GetLineColCache;
 
 typedef enum JSParseFunctionEnum {
@@ -21989,6 +22121,31 @@ typedef struct JSFunctionDef {
 
     JSModuleDef *module; /* != NULL when parsing a module */
     BOOL has_await; /* TRUE if await is used (used in module eval) */
+#if CONFIG_LAZY_COMPILE
+    int *var_hash_head;
+    int *var_hash_next;
+    int var_hash_mask;
+    int var_hash_cap;
+    BOOL has_with_var;
+    BOOL is_lazy;
+    BOOL is_materializing;
+    BOOL lazy_has_outer_eval;
+    BOOL lazy_uses_this;
+    BOOL lazy_uses_arguments;
+    BOOL lazy_uses_new_target;
+    BOOL lazy_uses_super;
+    uint32_t lazy_src_start;
+    uint32_t lazy_src_end;
+    uint32_t lazy_parse_start;
+    uint32_t lazy_parse_end;
+    JSLazySource *lazy_source;
+    uint64_t *lazy_ident_hashes;
+    uint32_t lazy_ident_count;
+    int *lazy_pvar_head;
+    JSLazyParentVarEntry *lazy_pvar_entries;
+    int lazy_pvar_mask;
+    int lazy_pvar_count;
+#endif
 } JSFunctionDef;
 
 typedef struct JSToken {
@@ -22030,7 +22187,46 @@ typedef struct JSParseState {
     BOOL allow_html_comments;
     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
     GetLineColCache get_line_col_cache;
+#if CONFIG_LAZY_COMPILE
+    JSLazySource *lazy_source;
+    uint32_t lazy_base_offset;
+    JSLazyPreparsePool lazy_pool;
+    struct {
+        const uint8_t *open_ptr;
+        int next_tok;
+        int bits;
+        uint8_t has_lf;
+    } skip_cache[32];
+    int skip_cache_idx;
+#endif
 } JSParseState;
+
+#if CONFIG_LAZY_COMPILE
+static inline uint32_t qjs_vh_hash(JSAtom a);
+static void qjs_vh_free(JSContext *ctx, JSFunctionDef *fd);
+static inline void qjs_vh_on_add(JSContext *ctx, JSFunctionDef *fd, int idx, JSAtom name);
+static int qjs_vh_resolve_scoped_var(JSFunctionDef *fd, JSAtom var_name, int scope_level);
+static int qjs_line_idx_get(GetLineColCache *s, const uint8_t *ptr);
+static JSLazySource *qjs_lazy_source_new(JSContext *ctx, const char *input, size_t input_len,
+                                         const char *filename, uint32_t base_line,
+                                         uint32_t base_col, BOOL is_module,
+                                         BOOL allow_html_comments);
+static void qjs_lazy_pool_free(JSContext *ctx, JSLazyPreparsePool *pool);
+static void qjs_fd_free_lazy(JSContext *ctx, JSFunctionDef *fd);
+static int qjs_try_lazy_preparse(JSParseState *s, JSFunctionDef *fd,
+                                 JSParseFunctionEnum func_type,
+                                 JSFunctionKindEnum func_kind,
+                                 const uint8_t *src_ptr,
+                                 JSFunctionDef **pfd);
+static JSValue qjs_create_lazy_function(JSContext *ctx, JSFunctionDef *fd);
+static int qjs_fast_skip_parens_token(JSParseState *s, int *pbits, BOOL no_line_terminator);
+static uint8_t *js_lazy_lre_compile(int *plen, char *error_msg, int error_msg_size,
+                                    const char *buf, size_t buf_len, int re_flags,
+                                    JSContext *ctx)
+{
+    return lre_compile(plen, error_msg, error_msg_size, buf, buf_len, re_flags, ctx);
+}
+#endif
 
 typedef struct JSOpCode {
 #ifdef DUMP_BYTECODE
@@ -22183,6 +22379,10 @@ static int get_line_col(int *pcol_num, const uint8_t *buf, size_t len)
 static int get_line_col_cached(GetLineColCache *s, int *pcol_num, const uint8_t *ptr)
 {
     int line_num, col_num;
+#if CONFIG_LAZY_COMPILE
+    if (qjs_line_idx_get(s, ptr))
+        goto done;
+#endif
     if (ptr >= s->ptr) {
         line_num = get_line_col(&col_num, s->ptr, ptr - s->ptr);
         if (line_num == 0) {
@@ -22211,8 +22411,14 @@ static int get_line_col_cached(GetLineColCache *s, int *pcol_num, const uint8_t 
         }
     }
     s->ptr = ptr;
+#if CONFIG_LAZY_COMPILE
+ done:
+    *pcol_num = (int)min_int64((int64_t)s->col_num + (s->line_num ? 0 : s->base_col), INT32_MAX - 1);
+    return (int)min_int64((int64_t)s->line_num + s->base_line, INT32_MAX - 1);
+#else
     *pcol_num = s->col_num;
     return s->line_num;
+#endif
 }
 
 /* 'ptr' is the position of the error in the source */
@@ -22221,6 +22427,10 @@ static int js_parse_error_v(JSParseState *s, const uint8_t *ptr, const char *fmt
     JSContext *ctx = s->ctx;
     int line_num, col_num;
     line_num = get_line_col(&col_num, s->buf_start, ptr - s->buf_start);
+#if CONFIG_LAZY_COMPILE
+    col_num = (int)min_int64((int64_t)col_num + (line_num ? 0 : s->get_line_col_cache.base_col), INT32_MAX - 1);
+    line_num = (int)min_int64((int64_t)line_num + s->get_line_col_cache.base_line, INT32_MAX - 1);
+#endif
     JS_ThrowError2(ctx, JS_SYNTAX_ERROR, fmt, ap, FALSE);
     build_backtrace(ctx, ctx->rt->current_exception, s->filename,
                     line_num + 1, col_num + 1, 0);
@@ -23893,6 +24103,16 @@ static int find_arg(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 
 static int find_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 {
+#if CONFIG_LAZY_COMPILE
+    if (fd->var_hash_head) {
+        uint32_t h = qjs_vh_hash(name) & (uint32_t)fd->var_hash_mask;
+        for (int i = fd->var_hash_head[h]; i >= 0; i = fd->var_hash_next[i]) {
+            if (fd->vars[i].var_name == name && fd->vars[i].scope_level == 0)
+                return i;
+        }
+        return find_arg(ctx, fd, name);
+    }
+#endif
     int i;
     for(i = fd->var_count; i-- > 0;) {
         if (fd->vars[i].var_name == name && fd->vars[i].scope_level == 0)
@@ -23905,6 +24125,16 @@ static int find_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 static int find_var_in_scope(JSContext *ctx, JSFunctionDef *fd,
                              JSAtom name, int scope_level)
 {
+#if CONFIG_LAZY_COMPILE
+    if (fd->var_hash_head) {
+        uint32_t h = qjs_vh_hash(name) & (uint32_t)fd->var_hash_mask;
+        for (int i = fd->var_hash_head[h]; i >= 0; i = fd->var_hash_next[i]) {
+            if (fd->vars[i].var_name == name && fd->vars[i].scope_level == scope_level)
+                return i;
+        }
+        return -1;
+    }
+#endif
     int scope_idx;
     for(scope_idx = fd->scopes[scope_level].first; scope_idx >= 0;
         scope_idx = fd->vars[scope_idx].scope_next) {
@@ -23933,6 +24163,19 @@ static BOOL is_child_scope(JSContext *ctx, JSFunctionDef *fd,
 static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
                                    JSAtom name, int scope_level)
 {
+#if CONFIG_LAZY_COMPILE
+    if (fd->var_hash_head) {
+        uint32_t h = qjs_vh_hash(name) & (uint32_t)fd->var_hash_mask;
+        for (int i = fd->var_hash_head[h]; i >= 0; i = fd->var_hash_next[i]) {
+            JSVarDef *vd = &fd->vars[i];
+            if (vd->var_name == name && vd->scope_level == 0) {
+                if (is_child_scope(ctx, fd, vd->scope_next, scope_level))
+                    return i;
+            }
+        }
+        return -1;
+    }
+#endif
     int i;
     for(i = 0; i < fd->var_count; i++) {
         JSVarDef *vd = &fd->vars[i];
@@ -23970,6 +24213,22 @@ static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
 static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                              int scope_idx, BOOL check_catch_var)
 {
+#if CONFIG_LAZY_COMPILE
+    if (fd->var_hash_head) {
+        uint32_t h = qjs_vh_hash(name) & (uint32_t)fd->var_hash_mask;
+        BOOL any = FALSE;
+        for (int i = fd->var_hash_head[h]; i >= 0; i = fd->var_hash_next[i]) {
+            if (fd->vars[i].var_name == name) { any = TRUE; break; }
+        }
+        if (!any) {
+            if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_GLOBAL) {
+                if (find_lexical_global_var(fd, name))
+                    return GLOBAL_VAR_OFFSET;
+            }
+            return -1;
+        }
+    }
+#endif
     while (scope_idx >= 0) {
         JSVarDef *vd = &fd->vars[scope_idx];
         if (vd->var_name == name &&
@@ -24070,6 +24329,9 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     memset(vd, 0, sizeof(*vd));
     vd->var_name = JS_DupAtom(ctx, name);
     vd->func_pool_idx = -1;
+#if CONFIG_LAZY_COMPILE
+    qjs_vh_on_add(ctx, fd, fd->var_count - 1, name);
+#endif
     return fd->var_count - 1;
 }
 
@@ -24682,6 +24944,13 @@ static BOOL has_lf_in_range(const uint8_t *p1, const uint8_t *p2)
    regexp parsing heuristics to handle most cases */
 static int js_parse_skip_parens_token(JSParseState *s, int *pbits, BOOL no_line_terminator)
 {
+#if CONFIG_LAZY_COMPILE
+    {
+        int fast_tok = qjs_fast_skip_parens_token(s, pbits, no_line_terminator);
+        if (fast_tok != -2)
+            return fast_tok;
+    }
+#endif
     char state[256];
     size_t level = 0;
     JSParsePos pos;
@@ -25797,7 +26066,11 @@ static BOOL has_with_scope(JSFunctionDef *s, int scope_level)
 {
     while (s) {
         /* no with in strict mode */
+#if CONFIG_LAZY_COMPILE
+        if (!(s->js_mode & JS_MODE_STRICT) && s->has_with_var) {
+#else
         if (!(s->js_mode & JS_MODE_STRICT)) {
+#endif
             int scope_idx = s->scopes[scope_level].first;
             while (scope_idx >= 0) {
                 JSVarDef *vd = &s->vars[scope_idx];
@@ -32071,6 +32344,14 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     for(i = 0; i < fd->var_count; i++) {
         JS_FreeAtom(ctx, fd->vars[i].var_name);
     }
+#if CONFIG_LAZY_COMPILE
+    qjs_vh_free(ctx, fd);
+    qjs_fd_free_lazy(ctx, fd);
+    if (fd->lazy_source) {
+        qjs_lazy_source_release(ctx->rt, fd->lazy_source);
+        fd->lazy_source = NULL;
+    }
+#endif
     js_free(ctx, fd->vars);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
@@ -32818,9 +33099,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
 
     /* resolve local scoped variables */
     var_idx = -1;
-    for (idx = s->scopes[scope_level].first; idx >= 0;) {
-        vd = &s->vars[idx];
-        if (vd->var_name == var_name) {
+#if CONFIG_LAZY_COMPILE
+    if (s->var_hash_head && !s->has_with_var && !s->has_parameter_expressions) {
+        idx = qjs_vh_resolve_scoped_var(s, var_name, scope_level);
+        if (idx >= 0) {
+            vd = &s->vars[idx];
             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
                 if (vd->is_const) {
                     dbuf_putc(bc, OP_throw_error);
@@ -32830,16 +33113,34 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 }
             }
             var_idx = idx;
-            break;
-        } else
-        if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
-            dbuf_putc(bc, OP_get_loc);
-            dbuf_put_u16(bc, idx);
-            var_object_test(ctx, s, var_name, op, bc, &label_done, 1);
         }
-        idx = vd->scope_next;
+        is_arg_scope = FALSE;
+    } else
+#endif
+    {
+        for (idx = s->scopes[scope_level].first; idx >= 0;) {
+            vd = &s->vars[idx];
+            if (vd->var_name == var_name) {
+                if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+                    if (vd->is_const) {
+                        dbuf_putc(bc, OP_throw_error);
+                        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                        dbuf_putc(bc, JS_THROW_VAR_RO);
+                        goto done;
+                    }
+                }
+                var_idx = idx;
+                break;
+            } else
+            if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
+                dbuf_putc(bc, OP_get_loc);
+                dbuf_put_u16(bc, idx);
+                var_object_test(ctx, s, var_name, op, bc, &label_done, 1);
+            }
+            idx = vd->scope_next;
+        }
+        is_arg_scope = (idx == ARG_SCOPE_END);
     }
-    is_arg_scope = (idx == ARG_SCOPE_END);
     if (var_idx < 0) {
         /* argument scope: variables are not visible but pseudo
            variables are visible */
@@ -32989,9 +33290,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     for (fd = s; fd->parent;) {
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
-        for (idx = fd->scopes[scope_level].first; idx >= 0;) {
-            vd = &fd->vars[idx];
-            if (vd->var_name == var_name) {
+#if CONFIG_LAZY_COMPILE
+        if (fd->var_hash_head && !fd->has_with_var && !fd->has_parameter_expressions) {
+            idx = qjs_vh_resolve_scoped_var(fd, var_name, scope_level);
+            if (idx >= 0) {
+                vd = &fd->vars[idx];
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
                     if (vd->is_const) {
                         dbuf_putc(bc, OP_throw_error);
@@ -33001,19 +33304,37 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     }
                 }
                 var_idx = idx;
-                break;
-            } else if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
-                capture_var(fd, vd);
-                idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, vd->var_name, FALSE, FALSE, JS_VAR_NORMAL);
-                if (idx >= 0) {
-                    dbuf_putc(bc, OP_get_var_ref);
-                    dbuf_put_u16(bc, idx);
-                    var_object_test(ctx, s, var_name, op, bc, &label_done, 1);
-                }
             }
-            idx = vd->scope_next;
+            is_arg_scope = FALSE;
+        } else
+#endif
+        {
+            for (idx = fd->scopes[scope_level].first; idx >= 0;) {
+                vd = &fd->vars[idx];
+                if (vd->var_name == var_name) {
+                    if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+                        if (vd->is_const) {
+                            dbuf_putc(bc, OP_throw_error);
+                            dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                            dbuf_putc(bc, JS_THROW_VAR_RO);
+                            goto done;
+                        }
+                    }
+                    var_idx = idx;
+                    break;
+                } else if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
+                    capture_var(fd, vd);
+                    idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, vd->var_name, FALSE, FALSE, JS_VAR_NORMAL);
+                    if (idx >= 0) {
+                        dbuf_putc(bc, OP_get_var_ref);
+                        dbuf_put_u16(bc, idx);
+                        var_object_test(ctx, s, var_name, op, bc, &label_done, 1);
+                    }
+                }
+                idx = vd->scope_next;
+            }
+            is_arg_scope = (idx == ARG_SCOPE_END);
         }
-        is_arg_scope = (idx == ARG_SCOPE_END);
         if (var_idx >= 0)
             break;
 
@@ -33069,7 +33390,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
        which is necessarily at the top level) */
     if (!fd)
         fd = s;
+#if CONFIG_LAZY_COMPILE
+    if (var_idx < 0 && (fd->is_eval || fd->is_materializing)) {
+#else
     if (var_idx < 0 && fd->is_eval) {
+#endif
         int idx1;
         for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
@@ -33550,7 +33875,11 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
        they must be all put in the closure. The closure variables are
        ordered by scope. It works only because no closure are created
        before. */
+#if CONFIG_LAZY_COMPILE
+    assert(s->is_eval || s->is_materializing || s->closure_var_count == 0);
+#else
     assert(s->is_eval || s->closure_var_count == 0);
+#endif
 
     /* XXX: inefficient, but eval performance is less critical */
     fd = s;
@@ -35914,6 +36243,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
     BOOL strip_var_debug;
     
+#if CONFIG_LAZY_COMPILE
+    if (fd->is_lazy)
+        return qjs_create_lazy_function(ctx, fd);
+#endif
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
@@ -36103,6 +36436,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         b->debug.source = fd->source;
         b->debug.source_len = fd->source_len;
     }
+#if CONFIG_LAZY_COMPILE
+    qjs_vh_free(ctx, fd);
+    qjs_fd_free_lazy(ctx, fd);
+#endif
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
 
@@ -36193,6 +36530,15 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JS_FreeContext(b->realm);
 
     JS_FreeAtomRT(rt, b->func_name);
+#if CONFIG_LAZY_COMPILE
+    if (b->is_lazy && b->lazy_info) {
+        if (b->lazy_info->compiled)
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b->lazy_info->compiled));
+        qjs_lazy_source_release(rt, b->lazy_info->source);
+        js_free_rt(rt, b->lazy_info);
+        b->lazy_info = NULL;
+    }
+#endif
     if (b->has_debug) {
         JS_FreeAtomRT(rt, b->debug.filename);
         js_free_rt(rt, b->debug.pc2line_buf);
@@ -36545,6 +36891,15 @@ static __exception int js_parse_function_decl2(JSParseState *s,
        regular identifiers for other function kinds. */
     fd->func_kind = func_kind;
     fd->func_type = func_type;
+#if CONFIG_LAZY_COMPILE
+    {
+        int lazy_res = qjs_try_lazy_preparse(s, fd, func_type, func_kind, ptr, pfd);
+        if (lazy_res > 0)
+            goto done;
+        if (lazy_res < 0)
+            goto fail;
+    }
+#endif
 
     if (func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ||
         func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
@@ -37026,6 +37381,17 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->get_line_col_cache.buf_start = s->buf_start;
     s->get_line_col_cache.line_num = 0;
     s->get_line_col_cache.col_num = 0;
+#if CONFIG_LAZY_COMPILE
+    s->get_line_col_cache.ctx = ctx;
+    s->get_line_col_cache.buf_end = s->buf_end;
+    s->get_line_col_cache.line_starts = NULL;
+    s->get_line_col_cache.line_starts_count = 0;
+    s->get_line_col_cache.lookup_count = 0;
+    s->get_line_col_cache.line_starts_ready = 0;
+    s->get_line_col_cache.all_ascii = 1;
+    s->get_line_col_cache.base_line = 0;
+    s->get_line_col_cache.base_col = 0;
+#endif
 }
 
 static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
@@ -37144,6 +37510,15 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     s->is_module = (m != NULL);
     s->allow_html_comments = !s->is_module;
+#if CONFIG_LAZY_COMPILE
+    if (!ctx->rt->lazy_compile_disabled && eval_type != JS_EVAL_TYPE_DIRECT && input_len >= 128) {
+        s->lazy_source = qjs_lazy_source_new(ctx, input, input_len, filename,
+                                             s->get_line_col_cache.base_line,
+                                             s->get_line_col_cache.base_col,
+                                             s->is_module, s->allow_html_comments);
+        s->lazy_base_offset = 0;
+    }
+#endif
 
     push_scope(s); /* body scope */
     fd->body_scope = fd->scope_level;
@@ -37170,6 +37545,13 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
+#if CONFIG_LAZY_COMPILE
+    js_free(ctx, s->get_line_col_cache.line_starts);
+    s->get_line_col_cache.line_starts = NULL;
+    qjs_lazy_source_release(ctx->rt, s->lazy_source);
+    s->lazy_source = NULL;
+    qjs_lazy_pool_free(ctx, &s->lazy_pool);
+#endif
     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
         ret_val = fun_obj;
     } else {
@@ -37177,11 +37559,22 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     return ret_val;
  fail1:
+#if CONFIG_LAZY_COMPILE
+    js_free(ctx, s->get_line_col_cache.line_starts);
+    s->get_line_col_cache.line_starts = NULL;
+    qjs_lazy_source_release(ctx->rt, s->lazy_source);
+    s->lazy_source = NULL;
+    qjs_lazy_pool_free(ctx, &s->lazy_pool);
+#endif
     /* XXX: should free all the unresolved dependencies */
     if (m)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_MODULE, m));
     return JS_EXCEPTION;
 }
+
+#if CONFIG_LAZY_COMPILE
+#include "quickjs-lazy.h"
+#endif
 
 /* the indirection is needed to make 'eval' optional */
 static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
@@ -37709,6 +38102,13 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
+#if CONFIG_LAZY_COMPILE
+    if (b->is_lazy) {
+        b = qjs_materialize_bytecode(s->ctx, b);
+        if (!b)
+            return -1;
+    }
+#endif
     uint32_t flags;
     int idx, i;
 
@@ -41227,6 +41627,13 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (js_class_has_bytecode(p->class_id)) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
+#if CONFIG_LAZY_COMPILE
+        if (b->is_lazy && b->lazy_info && !b->lazy_info->source->strip_source) {
+            JSLazyFuncInfo *info = b->lazy_info;
+            return JS_NewStringLen(ctx, info->source->buf + info->src_start,
+                                   info->src_end - info->src_start);
+        }
+#endif
         if (b->has_debug && b->debug.source) {
             return JS_NewStringLen(ctx, b->debug.source, b->debug.source_len);
         }

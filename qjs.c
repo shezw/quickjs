@@ -307,6 +307,7 @@ void help(void)
            "    --no-unhandled-rejection  ignore unhandled promise rejections\n"
            "-s                    strip all the debug info\n"
            "    --strip-source    strip the source code\n"
+           "    --no-lazy         disable lazy function compilation\n"
            "-q  --quit         just instantiate the interpreter and quit\n");
     exit(1);
 }
@@ -330,6 +331,7 @@ int main(int argc, char **argv)
     char *include_list[32];
     int i, include_count = 0;
     int strip_flags = 0;
+    int lazy_compile = 1;
     size_t stack_size = 0;
 
     /* cannot use getopt because we want to pass the command line to
@@ -441,6 +443,10 @@ int main(int argc, char **argv)
                 strip_flags = JS_STRIP_SOURCE;
                 continue;
             }
+            if (!strcmp(longopt, "no-lazy")) {
+                lazy_compile = 0;
+                continue;
+            }
             if (opt) {
                 fprintf(stderr, "qjs: unknown option '-%c'\n", opt);
             } else {
@@ -465,6 +471,8 @@ int main(int argc, char **argv)
     if (stack_size != 0)
         JS_SetMaxStackSize(rt, stack_size);
     JS_SetStripInfo(rt, strip_flags);
+    if (!lazy_compile)
+        JS_SetLazyCompile(rt, 0);
     js_std_set_worker_new_context_func(JS_NewCustomContext);
     js_std_init_handlers(rt);
     ctx = JS_NewCustomContext(rt);

@@ -37,6 +37,8 @@ endif
 #CONFIG_LTO=y
 # consider warnings as errors (for development)
 #CONFIG_WERROR=y
+# disable lazy function compilation and compile-time indexing (minimal footprint)
+#CONFIG_NO_LAZY_COMPILE=y
 # force 32 bit build on x86_64
 #CONFIG_M32=y
 # cosmopolitan build (see https://github.com/jart/cosmopolitan)
@@ -154,6 +156,9 @@ ifdef CONFIG_WERROR
 CFLAGS+=-Werror
 endif
 DEFINES:=-D_GNU_SOURCE -DCONFIG_VERSION=\"$(shell cat VERSION)\"
+ifdef CONFIG_NO_LAZY_COMPILE
+DEFINES+=-DCONFIG_LAZY_COMPILE=0
+endif
 ifdef CONFIG_WIN32
 DEFINES+=-D__USE_MINGW_ANSI_STDIO # for standard snprintf behavior
 endif
@@ -367,7 +372,7 @@ unicode_gen: $(OBJDIR)/unicode_gen.host.o $(OBJDIR)/cutils.host.o libunicode.c u
 
 clean:
 	rm -f repl.c out.c
-	rm -f *.a *.o *.d *~ unicode_gen regexp_test fuzz_eval fuzz_compile fuzz_regexp $(PROGS)
+	rm -f *.a *.o *.d *~ unicode_gen regexp_test test_lazy_capi fuzz_eval fuzz_compile fuzz_regexp $(PROGS)
 	rm -f hello.c test_fib.c
 	rm -f examples/*.so tests/*.so
 	rm -rf $(OBJDIR)/ *.dSYM/ qjs-debug$(EXE)
@@ -458,6 +463,8 @@ test: qjs$(EXE)
 	$(WINE) ./qjs$(EXE) --std tests/test_builtin.js
 	$(WINE) ./qjs$(EXE) tests/test_loop.js
 	$(WINE) ./qjs$(EXE) tests/test_bigint.js
+	$(WINE) ./qjs$(EXE) tests/test_lazy_compile.js
+	$(WINE) ./qjs$(EXE) --no-lazy tests/test_lazy_compile.js
 	$(WINE) ./qjs$(EXE) tests/test_cyclic_import.js
 	$(WINE) ./qjs$(EXE) tests/test_worker.js
 ifndef CONFIG_WIN32
@@ -468,6 +475,15 @@ ifdef CONFIG_SHARED_LIBS
 	$(WINE) ./qjs$(EXE) tests/test_bjson.js
 	$(WINE) ./qjs$(EXE) examples/test_point.js
 endif
+
+test-lazy: test_lazy_capi$(EXE)
+	$(WINE) ./test_lazy_capi$(EXE)
+
+test_lazy_capi$(EXE): $(OBJDIR)/tests/test_lazy_capi.o libquickjs$(LTOEXT).a
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(OBJDIR)/tests/test_lazy_capi.o: tests/test_lazy_capi.c quickjs.h | $(OBJDIR)
+	$(CC) $(CFLAGS_OPT) -I. -c -o $@ $<
 
 stats: qjs$(EXE)
 	$(WINE) ./qjs$(EXE) -qd

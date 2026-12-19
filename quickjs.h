@@ -931,6 +931,9 @@ void JS_SetCanBlock(JSRuntime *rt, JS_BOOL can_block);
 #define JS_STRIP_DEBUG  (1 << 1) /* strip all debug info including source code */
 void JS_SetStripInfo(JSRuntime *rt, int flags);
 int JS_GetStripInfo(JSRuntime *rt);
+/* enable or disable lazy function pre-parsing and on-demand compilation */
+void JS_SetLazyCompile(JSRuntime *rt, JS_BOOL enabled);
+JS_BOOL JS_GetLazyCompile(JSRuntime *rt);
 
 /* set the [IsHTMLDDA] internal slot */
 void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
