@@ -412,12 +412,169 @@ static void bench_synthetic(void)
     free(buf);
 }
 
+static void eval_to_string(const char *src, int lazy, int is_module, char *out, size_t out_sz)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    CHECK(rt != NULL);
+    JS_SetLazyCompile(rt, lazy);
+    JSContext *ctx = JS_NewContext(rt);
+    CHECK(ctx != NULL);
+
+    static const char pad[] =
+        "/* 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef */\n";
+    size_t pad_len = sizeof(pad) - 1;
+    size_t src_len = strlen(src);
+    char *full = malloc(pad_len + src_len + 1);
+    CHECK(full != NULL);
+    memcpy(full, pad, pad_len);
+    memcpy(full + pad_len, src, src_len + 1);
+
+    int flags = is_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL;
+    JSValue v = JS_Eval(ctx, full, pad_len + src_len, "arrow.js", flags);
+    if (is_module && !JS_IsException(v)) {
+        /* Resolve module promise if any, then read globalThis.__out */
+        JS_FreeValue(ctx, v);
+        JSContext *ctx1;
+        while (JS_ExecutePendingJob(rt, &ctx1) > 0) {}
+        JSValue g = JS_GetGlobalObject(ctx);
+        v = JS_GetPropertyStr(ctx, g, "__out");
+        JS_FreeValue(ctx, g);
+    }
+    if (JS_IsException(v)) {
+        JSValue ex = JS_GetException(ctx);
+        const char *es = JS_ToCString(ctx, ex);
+        snprintf(out, out_sz, "ERR:%s", es ? es : "<null>");
+        if (es) JS_FreeCString(ctx, es);
+        JS_FreeValue(ctx, ex);
+    } else {
+        const char *s = JS_ToCString(ctx, v);
+        snprintf(out, out_sz, "OK:%s", s ? s : "<null>");
+        if (s) JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, v);
+    }
+    free(full);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void test_nested_lazy_arrow_parity(void)
+{
+    static const struct {
+        const char *name;
+        int is_module;
+        const char *src;
+        const char *expected;
+    } cases[] = {
+        {
+            "zero_ref_this", 0,
+            "({ tag: 'OBJ', m() { const f = () => { const g = () => { return this.tag; }; return g(); }; return f(); } }).m()",
+            "OK:OBJ"
+        },
+        {
+            "zero_ref_new_target", 0,
+            "(function(){ function C(){ const f = () => { const g = () => { return new.target === C ? 'N' : 'C'; }; return g(); }; return { r: f() }; } return new C().r + C().r; })()",
+            "OK:NC"
+        },
+        {
+            "zero_ref_super_prop", 0,
+            "(function(){ class B { val(){ return 'B:' + this.x; } } class S extends B { constructor(x){ super(); this.x = x; } m(){ const f = () => { const g = () => { return super.val(); }; return g(); }; return f(); } } return new S(9).m(); })()",
+            "OK:B:9"
+        },
+        {
+            "zero_ref_super_call_fields", 0,
+            "(function(){ class B { constructor(v){ this.v = v; } } class S extends B { extra = 100; constructor(){ const f = () => { const g = () => { super(7); }; g(); }; f(); } } const s = new S(); return s.v + s.extra; })()",
+            "OK:107"
+        },
+        {
+            "zero_ref_arguments", 0,
+            "(function outer(){ const f = () => { const g = () => { return arguments.length + ':' + arguments[0]; }; return g(); }; return f(); })('hi', 'there')",
+            "OK:2:hi"
+        },
+        {
+            "with_ref_all_pseudo", 0,
+            "(function(){ class B { constructor(v){ this.v = v; } tag(k){ return this.v + ':' + k; } } class S extends B { constructor(k){ const f = () => { const g = () => { super(k); return super.tag(k) + ':' + (new.target === S) + ':' + arguments[0]; }; return g(); }; const r = f(); this.r = r; } } return new S(8).r; })()",
+            "OK:8:8:true:8"
+        },
+        {
+            "shadowed_arguments_let_and_param", 0,
+            "(function(){ function f1(){ { let arguments = 'L'; const a = () => { const b = () => { return arguments; }; return b(); }; return a(); } } function f2(arguments){ const a = () => { const b = () => { return arguments; }; return b(); }; return a(); } return f1(1) + ':' + f2('P'); })()",
+            "OK:L:P"
+        },
+        {
+            "derived_ctor_tdz_error", 0,
+            "(function(){ class B {} class S extends B { constructor(){ const f = () => { const g = () => { return this; }; return g(); }; f(); super(); } } new S(); })()",
+            "ERR:ReferenceError: this is not initialized"
+        },
+        {
+            "global_top_level_this", 0,
+            "const __f = () => { const __g = () => { return this === globalThis; }; return __g(); }; __f();",
+            "OK:true"
+        },
+        {
+            "module_top_level_this", 1,
+            "const f = () => { const g = () => { return typeof this; }; return g(); }; globalThis.__out = f();",
+            "OK:undefined"
+        },
+    };
+
+    size_t n = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < n; i++) {
+        char eager_out[256], lazy_out[256];
+        eval_to_string(cases[i].src, 0, cases[i].is_module, eager_out, sizeof(eager_out));
+        eval_to_string(cases[i].src, 1, cases[i].is_module, lazy_out, sizeof(lazy_out));
+        if (strcmp(eager_out, lazy_out) != 0 || strcmp(lazy_out, cases[i].expected) != 0) {
+            fprintf(stderr, "ARROW PARITY MISMATCH on %s:\n  expected: %s\n  eager   : %s\n  lazy    : %s\n",
+                    cases[i].name, cases[i].expected, eager_out, lazy_out);
+            exit(1);
+        }
+    }
+
+    /* Bytecode serialization of unmaterialized nested lazy arrow capturing pseudo-vars */
+    const char *ser_src =
+        "/* 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef */\n"
+        "class B { tag() { return 'B:' + this.v; } }\n"
+        "class S extends B {\n"
+        "  constructor(v) { const f = () => { const g = () => { super(); this.v = v; return super.tag() + ':' + (new.target === S) + ':' + arguments[0]; }; return g(); }; const o = f(); this.out = o; }\n"
+        "}\n"
+        "new S(42).out;\n";
+    JSRuntime *rt1 = JS_NewRuntime();
+    JSContext *ctx1 = JS_NewContext(rt1);
+    JS_SetLazyCompile(rt1, 1);
+    JSValue obj = JS_Eval(ctx1, ser_src, strlen(ser_src), "ser_arrow.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(obj));
+    size_t bc_len = 0;
+    uint8_t *bc = JS_WriteObject(ctx1, &bc_len, obj, JS_WRITE_OBJ_BYTECODE);
+    CHECK(bc != NULL && bc_len > 0);
+    JS_FreeValue(ctx1, obj);
+
+    JSRuntime *rt2 = JS_NewRuntime();
+    JSContext *ctx2 = JS_NewContext(rt2);
+    JSValue obj2 = JS_ReadObject(ctx2, bc, bc_len, JS_READ_OBJ_BYTECODE);
+    CHECK(!JS_IsException(obj2));
+    JSValue res = JS_EvalFunction(ctx2, obj2);
+    CHECK(!JS_IsException(res));
+    const char *rs = JS_ToCString(ctx2, res);
+    CHECK(rs != NULL && strcmp(rs, "B:42:true:42") == 0);
+    JS_FreeCString(ctx2, rs);
+    JS_FreeValue(ctx2, res);
+    js_free(ctx1, bc);
+    JS_FreeContext(ctx2);
+    JS_FreeRuntime(rt2);
+    JS_FreeContext(ctx1);
+    JS_FreeRuntime(rt1);
+
+    printf("nested_lazy_arrow_parity: %zu/%zu exact eager/lazy match + bytecode serialization PASS\n", n, n);
+}
+
 int main(void)
 {
     test_api_toggle();
     test_diff_compile();
     test_serialization_and_strip();
     test_utf8_stack_parity();
+    test_nested_lazy_arrow_parity();
     bench_synthetic();
     printf("ALL STANDALONE QUICKJS LAZY TESTS PASSED\n");
     return 0;

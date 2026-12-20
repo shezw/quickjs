@@ -519,6 +519,7 @@ typedef struct PPState {
     uint8_t uses_arguments;
     uint8_t uses_new_target;
     uint8_t uses_super;
+    uint8_t uses_super_call;
     uint8_t arrow_depth; /* 0 = inside root function; >0 if root is arrow or nested arrows */
 
     /* Label stack */
@@ -2453,15 +2454,15 @@ static int pp_parse_class(PPState *ps, int is_expr)
                 if (pp_next_token(ps) < 0) goto fail_pop;
                 uint8_t s_sup = ps->allow_super, s_sc = ps->allow_super_call, s_arg = ps->allow_arguments, s_nt = ps->allow_new_target;
                 uint8_t s_gen = ps->in_gen, s_async = ps->in_async, s_fy = ps->forbid_yield, s_fa = ps->forbid_await;
-                uint8_t s_loop = ps->in_loop, s_sw = ps->in_switch;
+                uint8_t s_loop = ps->in_loop, s_sw = ps->in_switch, s_ad = ps->arrow_depth;
                 int s_lbase = ps->label_base;
                 ps->allow_super = 1; ps->allow_super_call = 0; ps->allow_arguments = 0; ps->allow_new_target = 1;
                 ps->in_gen = 0; ps->in_async = 0; ps->forbid_yield = 0; ps->forbid_await = 0;
-                ps->in_loop = 0; ps->in_switch = 0; ps->label_base = ps->label_count;
+                ps->in_loop = 0; ps->in_switch = 0; ps->arrow_depth = 0; ps->label_base = ps->label_count;
                 int r = pp_parse_assign_expr(ps, 1, NULL, NULL);
                 ps->allow_super = s_sup; ps->allow_super_call = s_sc; ps->allow_arguments = s_arg; ps->allow_new_target = s_nt;
                 ps->in_gen = s_gen; ps->in_async = s_async; ps->forbid_yield = s_fy; ps->forbid_await = s_fa;
-                ps->in_loop = s_loop; ps->in_switch = s_sw; ps->label_base = s_lbase;
+                ps->in_loop = s_loop; ps->in_switch = s_sw; ps->arrow_depth = s_ad; ps->label_base = s_lbase;
                 if (r < 0) goto fail_pop;
             }
             if (pp_expect_semi(ps) < 0) goto fail_pop;
@@ -2512,14 +2513,22 @@ static int pp_parse_postfix_expr(PPState *ps, int allow_call, int *out_lhs_flags
         break;
     case PPT_SUPER:
         if (!ps->allow_super && !ps->allow_super_call) { ps->failed = 1; goto fail; }
-        ps->root_need_home_object = 1;
-        if (ps->arrow_depth > 0) ps->uses_super = 1;
         prev_was_super = 1;
         if (pp_next_token(ps) < 0) goto fail;
         if (ps->tok.kind == '(') {
             if (!ps->allow_super_call || !allow_call) { ps->failed = 1; goto fail; }
+            if (ps->arrow_depth > 0) {
+                ps->uses_super_call = 1;
+                ps->uses_this = 1;
+                ps->uses_new_target = 1;
+            }
         } else if (ps->tok.kind == '.' || ps->tok.kind == '[') {
             if (!ps->allow_super) { ps->failed = 1; goto fail; }
+            ps->root_need_home_object = 1;
+            if (ps->arrow_depth > 0) {
+                ps->uses_super = 1;
+                ps->uses_this = 1;
+            }
         } else {
             ps->failed = 1;
             goto fail;
@@ -4002,6 +4011,7 @@ static int qjs_try_lazy_preparse(JSParseState *s, JSFunctionDef *fd,
     fd->lazy_uses_arguments = ps.uses_arguments;
     fd->lazy_uses_new_target = ps.uses_new_target;
     fd->lazy_uses_super = ps.uses_super;
+    fd->lazy_uses_super_call = ps.uses_super_call;
     fd->lazy_source = s->lazy_source;
     s->lazy_source->ref_count++;
 
@@ -4160,6 +4170,9 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
     BOOL need_args = (fd->func_type == JS_PARSE_FUNC_ARROW) && (fd->lazy_uses_arguments || capture_all);
     BOOL need_nt = (fd->func_type == JS_PARSE_FUNC_ARROW) && (fd->lazy_uses_new_target || capture_all);
     BOOL need_sup = (fd->func_type == JS_PARSE_FUNC_ARROW) && (fd->lazy_uses_super || capture_all);
+    BOOL need_sup_call = (fd->func_type == JS_PARSE_FUNC_ARROW) && (fd->lazy_uses_super_call || capture_all);
+    BOOL need_cfi = need_sup_call;
+    uint64_t args_hash = pp_fnv1a((const uint8_t *)"arguments", 9);
 
     JSFunctionDef *cur = fd;
     for (;;) {
@@ -4168,7 +4181,7 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
         if (!cur)
             break;
 
-        /* Pseudo variables for arrow functions */
+        /* Pseudo variables for arrow functions (cannot be shadowed by user vars) */
         if (need_this && cur->has_this_binding) {
             if (cur->this_var_idx < 0)
                 cur->this_var_idx = add_var_this(ctx, cur);
@@ -4193,35 +4206,51 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
             }
             need_nt = FALSE;
         }
-        if (need_sup && cur->has_home_object) {
-            if (cur->home_object_var_idx < 0)
-                cur->home_object_var_idx = add_var(ctx, cur, JS_ATOM_home_object);
-            cur->need_home_object = TRUE;
-            if (cur->home_object_var_idx >= 0) {
-                JSVarDef *vd = &cur->vars[cur->home_object_var_idx];
-                capture_var(cur, vd);
-                if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, cur->home_object_var_idx,
-                                    vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
-                    goto fail;
+        if (need_sup && cur->has_this_binding) {
+            if (cur->has_home_object) {
+                if (cur->home_object_var_idx < 0)
+                    cur->home_object_var_idx = add_var(ctx, cur, JS_ATOM_home_object);
+                cur->need_home_object = TRUE;
+                if (cur->home_object_var_idx >= 0) {
+                    JSVarDef *vd = &cur->vars[cur->home_object_var_idx];
+                    capture_var(cur, vd);
+                    if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, cur->home_object_var_idx,
+                                        vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
+                        goto fail;
+                }
             }
             need_sup = FALSE;
         }
-        if (need_args && cur->has_arguments_binding) {
-            int aidx = add_arguments_var(ctx, cur);
-            if (aidx >= 0) {
-                JSVarDef *vd = &cur->vars[aidx];
-                capture_var(cur, vd);
-                if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, aidx,
-                                    vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
-                    goto fail;
+        if (need_sup_call && cur->has_this_binding) {
+            if (cur->is_derived_class_constructor) {
+                if (cur->this_active_func_var_idx < 0)
+                    cur->this_active_func_var_idx = add_var(ctx, cur, JS_ATOM_this_active_func);
+                if (cur->this_active_func_var_idx >= 0) {
+                    JSVarDef *vd = &cur->vars[cur->this_active_func_var_idx];
+                    capture_var(cur, vd);
+                    if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, cur->this_active_func_var_idx,
+                                        vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
+                        goto fail;
+                }
+            } else {
+                need_cfi = FALSE;
             }
-            need_args = FALSE;
+            need_sup_call = FALSE;
         }
-
-        if (!capture_all && fd->lazy_ident_count == 0) {
-            if (cur->is_eval)
-                break;
-            continue;
+        if (need_cfi) {
+            int cidx = cur->scopes[scope_level].first;
+            while (cidx >= 0) {
+                JSVarDef *vd = &cur->vars[cidx];
+                if (vd->var_name == JS_ATOM_class_fields_init) {
+                    capture_var(cur, vd);
+                    if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, cidx,
+                                        vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
+                        goto fail;
+                    need_cfi = FALSE;
+                    break;
+                }
+                cidx = vd->scope_next;
+            }
         }
 
         /* Helper macro to test if var_name is referenced by fd and not already shadowed */
@@ -4258,6 +4287,9 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
                 } \
             } \
         } while (0)
+
+        if (!capture_all && fd->lazy_ident_count == 0)
+            goto after_local_vars;
 
         /* Fast O(|child_idents|) path for large parent scopes */
         if (!capture_all && !cur->has_parameter_expressions && cur->var_count >= 64) {
@@ -4340,7 +4372,7 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
                         }
                     });
                 }
-                goto check_parent_closures;
+                goto after_local_vars;
             }
         }
 
@@ -4395,8 +4427,39 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
             }
         }
 
-        /* 5. Module / pre-populated outer closures on cur (if cur is module or materializing root!) */
-    check_parent_closures:
+        /* 5. Implicit 'arguments' binding (only if not shadowed by lexical/param/var 'arguments') */
+    after_local_vars:
+        if (need_args && cur->has_arguments_binding) {
+            int args_seen = 0;
+            for (uint32_t si = 0; si < seen_cnt; ++si) {
+                if (seen[si] == args_hash) {
+                    args_seen = 1;
+                    break;
+                }
+            }
+            if (!args_seen) {
+                int aidx = add_arguments_var(ctx, cur);
+                if (aidx >= 0) {
+                    JSVarDef *vd = &cur->vars[aidx];
+                    capture_var(cur, vd);
+                    if (get_closure_var(ctx, fd, cur, JS_CLOSURE_LOCAL, aidx,
+                                        vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
+                        goto fail;
+                    if (seen_cnt == seen_cap) {
+                        uint32_t nc = seen_cap * 2;
+                        uint64_t *ns = js_malloc(ctx, (size_t)nc * sizeof(uint64_t));
+                        if (!ns) goto fail;
+                        memcpy(ns, seen, (size_t)seen_cnt * sizeof(uint64_t));
+                        if (seen != seen_inline) js_free(ctx, seen);
+                        seen = ns; seen_cap = nc;
+                    }
+                    seen[seen_cnt++] = args_hash;
+                }
+            }
+            need_args = FALSE;
+        }
+
+        /* 6. Module / direct-eval / pre-populated outer closures on cur */
         if (cur->is_eval || cur->is_materializing) {
             for (int i = 0; i < cur->closure_var_count; ++i) {
                 JSClosureVar *cv = &cur->closure_var[i];
@@ -4404,11 +4467,91 @@ static int qjs_lazy_resolve_outer_closures(JSContext *ctx, JSFunctionDef *fd)
                     cv->closure_type == JS_CLOSURE_GLOBAL_DECL ||
                     cv->closure_type == JS_CLOSURE_GLOBAL_REF)
                     continue;
-                QJS_CHECK_AND_CAPTURE_NAME(cv->var_name, {
+                if (cv->var_name == JS_ATOM_this) {
+                    if (need_this) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        need_this = FALSE;
+                    }
+                    continue;
+                }
+                if (cv->var_name == JS_ATOM_new_target) {
+                    if (need_nt) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        need_nt = FALSE;
+                    }
+                    continue;
+                }
+                if (cv->var_name == JS_ATOM_home_object) {
+                    if (need_sup) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        need_sup = FALSE;
+                    }
+                    continue;
+                }
+                if (cv->var_name == JS_ATOM_this_active_func) {
+                    if (need_sup_call) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        need_sup_call = FALSE;
+                    }
+                    continue;
+                }
+                if (cv->var_name == JS_ATOM_class_fields_init) {
+                    if (need_cfi) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        need_cfi = FALSE;
+                    }
+                    continue;
+                }
+                if (cv->var_name == JS_ATOM__var_ ||
+                    cv->var_name == JS_ATOM__arg_var_ ||
+                    cv->var_name == JS_ATOM__with_) {
                     if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
                                         cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
                         goto fail;
-                });
+                    continue;
+                }
+                if (need_args && cv->var_name == JS_ATOM_arguments) {
+                    int args_seen = 0;
+                    for (uint32_t si = 0; si < seen_cnt; ++si) {
+                        if (seen[si] == args_hash) {
+                            args_seen = 1;
+                            break;
+                        }
+                    }
+                    if (!args_seen) {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                        if (seen_cnt == seen_cap) {
+                            uint32_t nc = seen_cap * 2;
+                            uint64_t *ns = js_malloc(ctx, (size_t)nc * sizeof(uint64_t));
+                            if (!ns) goto fail;
+                            memcpy(ns, seen, (size_t)seen_cnt * sizeof(uint64_t));
+                            if (seen != seen_inline) js_free(ctx, seen);
+                            seen = ns; seen_cap = nc;
+                        }
+                        seen[seen_cnt++] = args_hash;
+                    }
+                    need_args = FALSE;
+                    continue;
+                }
+                if (capture_all || fd->lazy_ident_count > 0) {
+                    QJS_CHECK_AND_CAPTURE_NAME(cv->var_name, {
+                        if (get_closure_var(ctx, fd, cur, JS_CLOSURE_REF, i,
+                                            cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
+                            goto fail;
+                    });
+                }
             }
             break;
         }

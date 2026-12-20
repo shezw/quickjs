@@ -22134,6 +22134,7 @@ typedef struct JSFunctionDef {
     BOOL lazy_uses_arguments;
     BOOL lazy_uses_new_target;
     BOOL lazy_uses_super;
+    BOOL lazy_uses_super_call;
     uint32_t lazy_src_start;
     uint32_t lazy_src_end;
     uint32_t lazy_parse_start;
